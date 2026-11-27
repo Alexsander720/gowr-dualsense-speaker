@@ -1,0 +1,4 @@
+lz4>=4.3.0
+# Optional (only for speaker peak logging in launch.log / meter.py):
+# pycaw>=20240210
+# comtypes>=1.4.0
