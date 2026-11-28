@@ -178,6 +178,16 @@ python patch_bank.py --game-dir "D:\Games\God of War Ragnarok"
 - **Никаких защищённых файлов игры:** в репозитории только открытый код на Python и PowerShell — без `.sbp`, `.bnk`, `.wem` и бинарников.
 - **Полная обратимость:** каждый изменяемый `.sbp` копируется в `.sbp.orig` перед первым патчем, а запаковка LZ4 проходит обратную проверку распаковкой.
 
+## Поддержка проекта
+
+Фикс бесплатный и открытый (MIT). Если он вернул к жизни динамик DualSense и есть желание угостить кофе:
+
+- **Ko-fi (PayPal / карты):** <https://ko-fi.com/alexsander720>
+- **Patreon:** <https://patreon.com/alexsander720>
+- **monobank банка:** <https://send.monobank.ua/jar/3zsHTXdRbt> · карта банки `4874 1000 3320 3608`
+- **USDT · TRC20 (Tron):** `TKhmtVEnuU5w73YMPT8adh7t3VZKJUUxmC`
+- **USDT · BEP20 (BNB Smart Chain):** `0xDC0c682922bF3194693774743fBB3fd20E7754c3`
+
 ## Лицензия
 
 [MIT](LICENSE)
