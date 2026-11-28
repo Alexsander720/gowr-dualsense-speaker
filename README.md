@@ -178,6 +178,16 @@ If the speaker works but buttons/sticks stop responding inside *God of War Ragna
 - **No copyrighted assets:** This repository contains only open-source Python and PowerShell scripts — no game soundbanks, audio files, or binaries.
 - **Reversible:** Every touched `.sbp` file is backed up to `.sbp.orig` before its first modification and verified via LZ4 frame round-trip decompression.
 
+## Support
+
+This fix is free and open-source (MIT). If it brought your DualSense speaker back to life and you'd like to buy me a coffee:
+
+- **Ko-fi (PayPal / cards):** <https://ko-fi.com/alexsander720>
+- **Patreon:** <https://patreon.com/alexsander720>
+- **monobank jar:** <https://send.monobank.ua/jar/3zsHTXdRbt> · jar card `4874 1000 3320 3608`
+- **USDT · TRC20 (Tron):** `TKhmtVEnuU5w73YMPT8adh7t3VZKJUUxmC`
+- **USDT · BEP20 (BNB Smart Chain):** `0xDC0c682922bF3194693774743fBB3fd20E7754c3`
+
 ## License
 
 [MIT](LICENSE)
