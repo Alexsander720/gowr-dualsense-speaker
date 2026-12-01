@@ -3,19 +3,31 @@
 Steam -> God of War Ragnarök -> Properties -> Launch Options:
     "C:\\Path\\To\\pythonw.exe" "C:\\Path\\To\\gowr-dualsense-speaker\\launch.py" %command%
 
+Optional flags (place BEFORE %command% / the game executable):
+    --list-devices          Print all active Windows audio render endpoints and exit.
+    --device "<query>"      Route Controller_Speaker to any Windows audio device instead
+                            of auto-detecting a DualSense. <query> can be an exact endpoint
+                            ID, or a case-insensitive substring of "Name (Device)".
+    --no-hid-route          Skip the DualSense HID Output Report 0x02 (speaker-enable).
+                            Normally sent automatically for native USB-C connections.
+
 How it works (does NOT modify GoWR.exe on disk):
   1) Detects an active DualSense / DualSense Edge Windows audio render endpoint
      (wired USB-C out of the box, or virtual USB DualSense via DSX over Bluetooth).
-  2) Optional Bluetooth/DSX automation: if no DualSense audio endpoint exists yet,
+  2) For native USB-C connections without DSX: sends a DualSense HID Output Report 0x02
+     to enable the onboard speaker (Windows boots DualSense with OUTPUT_PATH_SEL=0,
+     routing audio to the 3.5mm jack only; this report sets OUTPUT_PATH_SEL=3 to also
+     enable the onboard speaker — fixing GitHub Issue #1 / Reddit u/G305_Enjoyer).
+  3) Optional Bluetooth/DSX automation: if no DualSense audio endpoint exists yet,
      a physical DualSense is connected, and the optional Task Scheduler task
      'DSX_Elevated_Start' is installed (see dsx/setup_dsx_autolaunch.ps1),
      it silently starts DSX elevated without a UAC prompt, waits for the virtual
      audio endpoint + HidHide, and softly closes DSX after the game exits.
-  3) Scans GoWR.exe dynamically for the Wwise AddOutput("Controller_Speaker", idDevice=0)
+  4) Scans GoWR.exe dynamically for the Wwise AddOutput("Controller_Speaker", idDevice=0)
      call site (works across game updates without hardcoded addresses).
-  4) Launches GoWR.exe suspended, injects the DualSense endpoint's Wwise FNV-1 ID
+  5) Launches GoWR.exe suspended, injects the DualSense endpoint's Wwise FNV-1 ID
      into AkOutputSettings.idDevice in memory, and resumes the game.
-  5) If no DualSense is connected or the pattern is not found, launches GoWR.exe untouched.
+  6) If no DualSense is connected or the pattern is not found, launches GoWR.exe untouched.
 
 Logs are written to launch.log in the same folder. Create an empty 'nopatch' file
 next to launch.py to temporarily bypass patching.
@@ -24,6 +36,7 @@ import ctypes
 import struct
 import subprocess
 import sys
+import threading
 import time
 import winreg
 from ctypes import wintypes
@@ -59,43 +72,174 @@ def wwise_id(s: str) -> int:
     return h
 
 
+# ---------- Windows audio endpoint enumeration ----------
+
+_REG_RENDER = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render"
+_KEY_NAME = "{a45c254e-df1c-4efd-8020-67d146a850e0},2"
+_KEY_DEV  = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6"
+_KEY_PNP  = "{b3f8fa53-0004-438e-9003-51a46e139bfc},2"
+
+
+def _read_endpoint(guid: str) -> dict | None:
+    """Read one registry endpoint entry; return None if inactive or unreadable."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _REG_RENDER + "\\" + guid) as k:
+            if winreg.QueryValueEx(k, "DeviceState")[0] != 1:
+                return None
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _REG_RENDER + "\\" + guid + r"\Properties") as p:
+            dev  = winreg.QueryValueEx(p, _KEY_DEV)[0]
+            name = winreg.QueryValueEx(p, _KEY_NAME)[0]
+            ep   = "{0.0.0.00000000}." + guid.lower()
+            try:
+                pnp = str(winreg.QueryValueEx(p, _KEY_PNP)[0]).upper()
+            except OSError:
+                pnp = ""
+            is_ds = (f"VID_{SONY_VID}" in pnp and
+                     any(f"PID_{pid}" in pnp for pid in DUALSENSE_PIDS))
+            return {"name": name, "dev": dev, "ep": ep,
+                    "wwise_id": wwise_id(ep), "is_dualsense": is_ds, "pnp": pnp}
+    except OSError:
+        return None
+
+
+def list_all_endpoints() -> list[dict]:
+    """Return all active Windows audio Render endpoints as a list of dicts."""
+    results = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _REG_RENDER) as root:
+            i = 0
+            while True:
+                try:
+                    guid = winreg.EnumKey(root, i)
+                except OSError:
+                    break
+                i += 1
+                ep = _read_endpoint(guid)
+                if ep:
+                    results.append(ep)
+    except OSError:
+        pass
+    return results
+
+
+def find_endpoint_by_query(query: str, endpoints: list[dict]) -> dict | None:
+    """Match query against endpoints.
+
+    Priority: exact endpoint ID > substring of "Name (Device)" > name only > dev only.
+    All comparisons are case-insensitive.
+    """
+    ql = query.lower()
+    for ep in endpoints:
+        if ep["ep"].lower() == ql:
+            return ep
+    for ep in endpoints:
+        if ql in f"{ep['name']} ({ep['dev']})".lower():
+            return ep
+    for ep in endpoints:
+        if ql in ep["name"].lower():
+            return ep
+    for ep in endpoints:
+        if ql in ep["dev"].lower():
+            return ep
+    return None
+
+
 def dualsense_endpoint():
     """Find an active Windows audio Render endpoint for DualSense / DualSense Edge (any OS language)."""
-    base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render"
-    name_key = "{a45c254e-df1c-4efd-8020-67d146a850e0},2"
-    dev_key = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6"
-    pnp_key = "{b3f8fa53-0004-438e-9003-51a46e139bfc},2"
-
     fallback = None
-    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as root:
-        i = 0
-        while True:
-            try:
-                guid = winreg.EnumKey(root, i)
-            except OSError:
-                return fallback
-            i += 1
-            try:
-                with winreg.OpenKey(root, guid) as k:
-                    if winreg.QueryValueEx(k, "DeviceState")[0] != 1:  # DEVICE_STATE_ACTIVE
-                        continue
-                with winreg.OpenKey(root, guid + r"\Properties") as p:
-                    dev = winreg.QueryValueEx(p, dev_key)[0]
-                    name = winreg.QueryValueEx(p, name_key)[0]
-                    ep = "{0.0.0.00000000}." + guid.lower()
-                    try:
-                        pnp = str(winreg.QueryValueEx(p, pnp_key)[0]).upper()
-                    except OSError:
-                        pnp = ""
-                    # Primary check: exact Sony DualSense / DualSense Edge USB hardware ID
-                    if f"VID_{SONY_VID}" in pnp and any(f"PID_{pid}" in pnp for pid in DUALSENSE_PIDS):
-                        return ep, name, dev
-                    # Fallback check by friendly device name
-                    if fallback is None and ("DualSense" in dev or "Wireless Controller" in dev):
-                        fallback = (ep, name, dev)
-            except OSError:
-                continue
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _REG_RENDER) as root:
+            i = 0
+            while True:
+                try:
+                    guid = winreg.EnumKey(root, i)
+                except OSError:
+                    return fallback
+                i += 1
+                ep = _read_endpoint(guid)
+                if ep is None:
+                    continue
+                if ep["is_dualsense"]:
+                    return (ep["ep"], ep["name"], ep["dev"])
+                if fallback is None and ("DualSense" in ep["dev"] or "Wireless Controller" in ep["dev"]):
+                    fallback = (ep["ep"], ep["name"], ep["dev"])
+    except OSError:
+        return fallback
+    return fallback
 
+
+# ---------- CLI helpers ----------
+
+def parse_own_args(argv: list[str]) -> tuple[bool, str | None, bool, list[str]]:
+    """Parse our own flags from argv before the game executable.
+
+    Returns (list_devices, device_query, no_hid_route, remaining_game_args).
+    Stops at the first argument that is not one of our recognised flags.
+    """
+    list_devices = False
+    device_query: str | None = None
+    no_hid_route = False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--list-devices":
+            list_devices = True
+            i += 1
+        elif a == "--device":
+            if i + 1 < len(argv):
+                device_query = argv[i + 1]
+                i += 2
+            else:
+                i += 1
+        elif a == "--no-hid-route":
+            no_hid_route = True
+            i += 1
+        else:
+            break  # first non-flag arg = game executable; pass everything from here to game
+    return list_devices, device_query, no_hid_route, argv[i:]
+
+
+def _cmd_list_devices() -> None:
+    """Print all active Windows audio render endpoints to stdout and exit."""
+    endpoints = list_all_endpoints()
+    if not endpoints:
+        print("No active audio render endpoints found.")
+        return
+    print(f"{'#':>2}  {'Name (Device)':<52} {'wwise_id':>12}  Flags")
+    print("-" * 74)
+    for i, e in enumerate(endpoints):
+        label = f"{e['name']} ({e['dev']})"
+        if len(label) > 51:
+            label = label[:48] + "..."
+        flags = " [DualSense]" if e["is_dualsense"] else ""
+        print(f"{i:>2}  {label:<52} {e['wwise_id']:>12}{flags}")
+
+
+# ---------- DualSense HID speaker re-assertion daemon ----------
+
+def _start_hid_route_daemon(hproc) -> None:
+    """Start a daemon thread that re-asserts the DualSense speaker route at +3 s and +8 s.
+
+    GoWR.exe (libScePad) may reset audio_control on pad init; re-sending ensures the
+    onboard speaker stays enabled throughout gameplay.
+    """
+    def _run():
+        try:
+            from dualsense_hid import enable_dualsense_speaker
+        except Exception:
+            return
+        for sleep_secs in (3.0, 5.0):   # +3 s, then +5 s more (= +8 s from game start)
+            deadline = time.time() + sleep_secs
+            while time.time() < deadline:
+                if k32.WaitForSingleObject(hproc, 50) != 0x102:  # game exited
+                    return
+            enable_dualsense_speaker(log)
+
+    t = threading.Thread(target=_run, daemon=True, name="hid-route")
+    t.start()
+
+
+# ---------- Physical DualSense / DSX helpers ----------
 
 def has_physical_dualsense() -> bool:
     """Fast (~5 ms) cfgmgr32 check whether a DualSense / Edge HID node is currently connected."""
@@ -296,14 +440,12 @@ def find_patch_sites(exe_path: Path) -> dict | None:
     # 4. Find a 32-byte zeroed code cave at the tail of the .text page (within mapped virtual page)
     mapped_end = (tvsize + 0xFFF) & ~0xFFF
     cave_rva = None
-    # Prefer the zero padding right after VirtualSize (still inside the last executable page)
     tail_start = (tvsize + 0x1F) & ~0x1F
     for cand in range(tail_start, min(mapped_end, trsize) - 32 + 1, 16):
         if tbytes[cand:cand + 32] == b"\x00" * 32:
             cave_rva = tvaddr + cand
             break
     if cave_rva is None:
-        # Windows zero-fills the remainder of the mapped virtual page past SizeOfRawData
         virt_tail = (max(tail_start, trsize) + 0xF) & ~0xF
         if mapped_end - virt_tail >= 32:
             cave_rva = tvaddr + virt_tail
@@ -387,7 +529,11 @@ def patch_process(h, sites: dict, device_id: int) -> str:
 
 
 def watch_speaker(hproc, endpoint_id: str) -> None:
-    """Optionally log DualSense speaker bursts (channels 1-2) while the game runs if pycaw is installed."""
+    """Log DualSense audio bursts (all 4 channels) while the game runs if pycaw is installed.
+
+    ch 1-2 (FL/FR) = speaker / headphone DAC output (controlled by HID OUTPUT_PATH_SEL).
+    ch 3-4 (BL/BR) = haptic actuators / voice coils (vibration, NOT the onboard speaker).
+    """
     try:
         sys.path.insert(0, str(Path(__file__).parent))
         from meter import open_meter
@@ -396,29 +542,60 @@ def watch_speaker(hproc, endpoint_id: str) -> None:
         k32.WaitForSingleObject(hproc, 0xFFFFFFFF)
         return
     arr = (ctypes.c_float * n)()
-    start = peak = last = None
+    sp_start = sp_peak = sp_last = None
     while k32.WaitForSingleObject(hproc, 20) == 0x102:  # WAIT_TIMEOUT
         meter.GetChannelsPeakValues(n, arr)
-        v = max(arr[0], arr[1])
+        v_sp  = max(arr[0], arr[1]) if n >= 2 else 0.0
+        v_hap = max(arr[2], arr[3]) if n >= 4 else 0.0
         now = time.time()
-        if v > 0.01:
-            if start is None:
-                start, peak = now, 0.0
-            peak, last = max(peak, v), now
-        elif start is not None and now - last > 0.3:
-            log(f"SPEAKER: {last - start + 0.02:.2f}s, peak {peak:.2f}")
-            start = None
+        if v_sp > 0.01:
+            if sp_start is None:
+                sp_start, sp_peak = now, 0.0
+            sp_peak, sp_last = max(sp_peak, v_sp), now
+        elif sp_start is not None and now - sp_last > 0.3:
+            hap_note = f", haptics={v_hap:.2f}" if n >= 4 else ""
+            log(f"SPEAKER: {sp_last - sp_start + 0.02:.2f}s, peak {sp_peak:.2f}{hap_note}")
+            sp_start = None
 
 
 def main():
-    args = sys.argv[1:]
+    all_args = sys.argv[1:]
+    list_devs, device_query, no_hid_route, args = parse_own_args(all_args)
+
+    if list_devs:
+        _cmd_list_devices()
+        return
+
     if not args:
-        sys.exit('Usage: python launch.py "<path-to-GoWR.exe>" [args...]')
+        sys.exit(
+            'Usage: python launch.py [--list-devices] [--device "<name>"] '
+            '[--no-hid-route] "<GoWR.exe>" [args...]'
+        )
+
     if NOPATCH.exists():
         log("nopatch file present — launching untouched")
         sys.exit(subprocess.call(args))
 
-    ep, started_dsx = ensure_dsx_and_endpoint()
+    # --- determine audio endpoint ---
+    ep: tuple | None = None
+    is_ds_ep = False
+    started_dsx = False
+
+    if device_query is not None:
+        endpoints = list_all_endpoints()
+        matched = find_endpoint_by_query(device_query, endpoints)
+        if matched:
+            ep = (matched["ep"], matched["name"], matched["dev"])
+            is_ds_ep = matched["is_dualsense"]
+            log(f"--device matched: {matched['name']} | {matched['dev']} -> wwise_id={matched['wwise_id']}")
+        else:
+            names = "; ".join(f"{e['name']} ({e['dev']})" for e in endpoints) or "none found"
+            log(f"--device {device_query!r} not matched. Active devices: {names}")
+            sys.exit(subprocess.call(args))  # never crash Steam — launch untouched
+    else:
+        ep, started_dsx = ensure_dsx_and_endpoint()
+        is_ds_ep = ep is not None
+
     try:
         if not ep:
             log("DualSense audio endpoint not found — launching untouched")
@@ -433,6 +610,14 @@ def main():
         if not sites:
             log("Controller_Speaker pattern not found in", exe_path, "— launching untouched")
             sys.exit(subprocess.call(args))
+
+        # HID speaker route: enable onboard speaker for native USB-C (Issue #1 fix)
+        if is_ds_ep and not no_hid_route:
+            try:
+                from dualsense_hid import enable_dualsense_speaker
+                enable_dualsense_speaker(log)
+            except Exception as e:
+                log(f"HID route (non-fatal): {e}")
 
         si = STARTUPINFO(cb=ctypes.sizeof(STARTUPINFO))
         pi = PROCESS_INFORMATION()
@@ -451,6 +636,11 @@ def main():
             log("Memory patch failed:", e)
         k32.ResumeThread(pi.hThread)
         k32.CloseHandle(pi.hThread)
+
+        # Re-assert HID speaker route at +3 s and +8 s in case GoWR.exe resets on pad init
+        if is_ds_ep and not no_hid_route:
+            _start_hid_route_daemon(pi.hProcess)
+
         watch_speaker(pi.hProcess, endpoint_id)
         code = wintypes.DWORD()
         k32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))

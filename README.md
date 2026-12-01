@@ -6,14 +6,17 @@ Restores the **DualSense / DualSense Edge controller speaker** in *God of War Ra
 
 ## Why the controller speaker is silent on PC
 
-All DualSense speaker buses, aux sends, and audio assets are still present inside the PC Wwise soundbanks (`exec\wad\pc_le\soundbanks\*.sbp`), including the wolf sled jingles, low-health stingers, Verdandi whispers, and Helios banter in *Valhalla*. The speaker stays silent on PC because of **two bugs left over from the PS5 port**:
+All DualSense speaker buses, aux sends, and audio assets are still present inside the PC Wwise soundbanks (`exec\wad\pc_le\soundbanks\*.sbp`), including the wolf sled jingles, low-health stingers, Verdandi whispers, and Helios banter in *Valhalla*. The speaker stays silent on PC because of **three bugs left over from the PS5 port**:
 
 1. **`init.sbp` (Wwise 2021.1 / v140):** The `Controller_Speaker` audio device is still configured with the PS5-only `AudioDevice` sink plugin (`0x00B30007`) instead of Windows `System` (`0x00AE0007`), and its parent bus `spk_top` points to `System` instead of `Controller_Speaker`.
 2. **`GoWR.exe`:** Calls `AK::SoundEngine::AddOutput("Controller_Speaker", idDevice = 0)`. With `idDevice = 0`, Wwise routes the output to your default Windows playback device (speakers/headphones) rather than the DualSense WASAPI endpoint.
+3. **DualSense USB HID output path (native USB-C without DSX):** Windows boots DualSense with `OUTPUT_PATH_SEL = 0` — audio on channels 1–2 goes to the **3.5mm headphone jack only**, with the onboard speaker muted. DSX automatically sends a HID Output Report to enable the speaker; without DSX the speaker stays silent even though audio *is* reaching the DualSense. **v1.1.0 fixes this automatically** via a pure-Python `ctypes` HID report (zero extra dependencies).
 
-This patch fixes both cleanly:
+> **DualSense USB audio architecture:** When connected via USB-C, DualSense registers in Windows as a **4.0 Quadraphonic** device. Channels 1–2 (FL/FR) feed the audio DAC that drives both the 3.5mm headphone jack and the onboard speaker (selected by `OUTPUT_PATH_SEL` in the HID report). Channels 3–4 (BL/BR) drive the **haptic actuators / voice coils** (rumble & adaptive triggers) — they are *not* the onboard speaker, even though they vibrate audibly during the Windows speaker test.
+
+This patch fixes all three:
 - **`patch_bank.py`** patches `init.sbp` (also locking `Controller_Speaker` to `2.0 Stereo` so surround audio never bleeds into DualSense haptics channels 3–4) and lets you choose between pure vanilla, native + developer-forgotten sounds, or an expanded HUD & Odin's Ravens pack. Every modified `.sbp` gets an automatic `.sbp.orig` backup.
-- **`launch.py`** dynamically scans `GoWR.exe` for the `AddOutput("Controller_Speaker", idDevice=0)` call site, starts the process suspended, injects your DualSense endpoint's Wwise FNV-1 ID into `AkOutputSettings.idDevice` in memory, and resumes the game. **`GoWR.exe` on disk is never modified.**
+- **`launch.py`** dynamically scans `GoWR.exe` for the `AddOutput("Controller_Speaker", idDevice=0)` call site, starts the process suspended, injects your DualSense endpoint's Wwise FNV-1 ID into `AkOutputSettings.idDevice` in memory, and resumes the game. **`GoWR.exe` on disk is never modified.** For native USB-C, it also sends a DualSense HID Output Report 0x02 to enable the onboard speaker.
 
 ---
 
@@ -115,6 +118,26 @@ python patch_bank.py --game-dir "D:\Games\God of War Ragnarok"
 4. Make sure the DualSense playback device is **enabled and not muted** in Windows (`Win+R` → `mmsys.cpl` → Playback tab → *Speakers (DualSense Wireless Controller)*). Keep your headphones/speakers as the **Default Device** — do **not** set DualSense as default.
 5. Launch the game and test right away: open **Settings → Audio** and move the **Controller Speaker** volume slider — you should immediately hear ticks coming out of the DualSense!
 
+### Optional: Route to any Windows audio device (`--list-devices` / `--device`)
+
+You can route the Controller Speaker to **any active Windows audio output** (desktop speakers, USB DAC, virtual cable, etc.) instead of a DualSense:
+
+```powershell
+# See all active output devices with their wwise_id
+python launch.py --list-devices
+
+# Route to a specific device (case-insensitive substring match)
+"C:\Path\To\pythonw.exe" "C:\Tools\gowr-dualsense-speaker\launch.py" --device "Realtek" %command%
+"C:\Path\To\pythonw.exe" "C:\Tools\gowr-dualsense-speaker\launch.py" --device "DualSense" %command%
+```
+
+`--device` matching order: exact endpoint ID → substring of `"Name (Device)"` → name → device name. If not found, the game launches untouched and available device names are logged to `launch.log`.
+
+**`--no-hid-route`** — skip the automatic DualSense HID speaker report (useful if you manage HID routing yourself or via DSX):
+```text
+"C:\Path\To\pythonw.exe" "C:\Tools\gowr-dualsense-speaker\launch.py" --no-hid-route %command%
+```
+
 ---
 
 ## Wireless Setup (Bluetooth + DSX v3)
@@ -156,14 +179,16 @@ If the speaker works but buttons/sticks stop responding inside *God of War Ragna
 3. **Global PlayStation Support:** Steam → **Settings → Controller → PlayStation Controller Support** → set to **Disabled** (or *Enabled in games w/o support*) so `ISteamInput` doesn't grab DualSense with an empty binding profile.
 
 ### No sound from the DualSense speaker
-- Open `launch.log` next to `launch.py`. A healthy launch logs:
+- Open `launch.log` next to `launch.py`. A healthy USB-C launch (v1.1.0+) logs:
   ```text
   endpoint: ... | DualSense Wireless Controller | {0.0.0.00000000}.{...} -> wwise_id=...
+  DualSense HID PID=0CE6: speaker route enabled (rpt=48B, audio_ctrl=0x30)
   patched OK (base=0x..., site=0x..., cave=0x...)
   ```
 - If `launch.log` says `DualSense audio endpoint not found`: make sure the DualSense playback device is **Enabled** in `mmsys.cpl` (for Bluetooth, DSX v3 Audio Passthrough must be active).
+- If you hear audio **only from the 3.5mm jack** but not the onboard speaker on USB-C: the HID route may have been suppressed. Check `launch.log` for `HID` lines. You can remove `--no-hid-route` if present, or verify DSX is not interfering.
 - Check the in-game **Settings → Audio → Controller Speaker** volume slider (and Windows playback volume for the DualSense device).
-- Optionally install `pip install pycaw comtypes` and run `python meter.py 60` while playing to see real-time peak meters for channels 1–2 (speaker) and 3–4 (haptics).
+- Optionally install `pip install pycaw comtypes` and run `python meter.py 60` while playing to see real-time peak meters. Activity on **ch 1–2** means audio is hitting the speaker/DAC path; activity on **ch 3–4** is haptics (voice coils), not the speaker.
 
 ### Temporary bypass, game updates & uninstall
 - **Temporary bypass:** create an empty file named `nopatch` next to `launch.py` — the game will launch completely untouched.
@@ -177,6 +202,7 @@ If the speaker works but buttons/sticks stop responding inside *God of War Ragna
 - **Zero binary disk modifications:** `GoWR.exe` is never modified on disk; the 15-byte code cave only runs in memory for the current session.
 - **No copyrighted assets:** This repository contains only open-source Python and PowerShell scripts — no game soundbanks, audio files, or binaries.
 - **Reversible:** Every touched `.sbp` file is backed up to `.sbp.orig` before its first modification and verified via LZ4 frame round-trip decompression.
+- **DualSense USB-C HID speaker routing (v1.1.0):** `launch.py` sends a minimal USB HID Output Report `0x02` to the DualSense gamepad interface (`FILE_SHARE_READ | FILE_SHARE_WRITE` — never exclusive). Only 3 fields are changed: `valid_flag0=0xA0` (enable speaker volume + audio control), `speaker_volume=0x64` (100%), `audio_control=0x30` (OUTPUT_PATH_SEL=3: route R-channel to onboard speaker). All motor, adaptive-trigger, LED, and mic valid bits are explicitly zero — those subsystems are completely untouched. The report is sent once before game start and re-asserted at +3 s and +8 s via a daemon thread in case `GoWR.exe`/libScePad resets the routing during pad initialization.
 
 ## Support
 
