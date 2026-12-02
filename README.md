@@ -68,8 +68,8 @@ Calibrated to `-7.0 .. -9.5 dB` to match native wolf-sled peaks (`~0.10–0.25`)
 
 - **Windows 10 / 11**
 - **DualSense** or **DualSense Edge** controller:
-  - **USB-C wired:** works out of the box, no third-party controller apps needed.
-  - **Bluetooth wireless:** requires [DSX v3](https://store.steampowered.com/app/1812620/DSX/) with Virtual DualSense Emulation + Audio Passthrough (Windows does not expose the DualSense USB Audio device over standard Bluetooth).
+  - **USB-C wired:** works out of the box, no third-party controller apps needed (`launch.py` continuously keeps the DualSense HID speaker route active across title-screen init, USB reconnects, and DualSense Edge profile switches).
+  - **Bluetooth wireless:** works with [DSX v3](https://store.steampowered.com/app/1812620/DSX/) (Virtual DualSense Emulation + Audio Passthrough) or **DS5 Untethered** (Windows does not expose the DualSense USB Audio device over standard Bluetooth).
 - **Python 3.10+** ([python.org](https://www.python.org/downloads/) — check *"Add Python to PATH"* during install).
 
 ---
@@ -202,7 +202,7 @@ If the speaker works but buttons/sticks stop responding inside *God of War Ragna
 - **Zero binary disk modifications:** `GoWR.exe` is never modified on disk; the 15-byte code cave only runs in memory for the current session.
 - **No copyrighted assets:** This repository contains only open-source Python and PowerShell scripts — no game soundbanks, audio files, or binaries.
 - **Reversible:** Every touched `.sbp` file is backed up to `.sbp.orig` before its first modification and verified via LZ4 frame round-trip decompression.
-- **DualSense USB-C HID speaker routing (v1.1.0):** `launch.py` sends a minimal USB HID Output Report `0x02` to the DualSense gamepad interface (`FILE_SHARE_READ | FILE_SHARE_WRITE` — never exclusive). Only 3 fields are changed: `valid_flag0=0xA0` (enable speaker volume + audio control), `speaker_volume=0x64` (100%), `audio_control=0x30` (OUTPUT_PATH_SEL=3: route R-channel to onboard speaker). All motor, adaptive-trigger, LED, and mic valid bits are explicitly zero — those subsystems are completely untouched. The report is sent once before game start and re-asserted at +3 s and +8 s via a daemon thread in case `GoWR.exe`/libScePad resets the routing during pad initialization.
+- **DualSense USB-C HID speaker routing (v1.1.1):** `launch.py` sends a minimal USB HID Output Report `0x02` to the DualSense gamepad interface (`FILE_SHARE_READ | FILE_SHARE_WRITE` — never exclusive). Only audio fields are enabled: `valid_flag0=0xA0` (speaker volume + audio control), `valid_flag1=0x80` (audio_control2), `speaker_volume=0x64` (100%), `audio_control=0x30` (OUTPUT_PATH_SEL=3: route R-channel to onboard speaker), and `audio_control2=0x02` (+6 dB preamp). All motor, adaptive-trigger, LED, and mic valid bits are explicitly zero — those subsystems are completely untouched. The report is sent once before game start and silently re-asserted every 3 seconds while `GoWR.exe` runs so the onboard speaker survives title-screen pad init, USB reconnects, and DualSense Edge profile switches.
 
 ## Support
 

@@ -261,5 +261,36 @@ class TestWwiseId(unittest.TestCase):
         self.assertEqual(wwise_id(s), wwise_id(s))
 
 
+class TestHidRouteDaemon(unittest.TestCase):
+
+    def test_daemon_reasserts_until_process_exits(self):
+        import threading
+        from unittest import mock
+        import launch
+
+        done = threading.Event()
+        wait_results = iter([0x102, 0x102, 0x102, 0])  # 3 timeouts, then process exit
+        calls = []
+
+        def fake_wait(h, ms):
+            self.assertEqual(ms, 3000)
+            res = next(wait_results, 0)
+            if res == 0:
+                done.set()
+            return res
+
+        def fake_enable(log_fn=None):
+            calls.append(log_fn)
+            return []
+
+        with mock.patch.object(launch.k32, "WaitForSingleObject", side_effect=fake_wait), \
+             mock.patch("dualsense_hid.enable_dualsense_speaker", side_effect=fake_enable):
+            launch._start_hid_route_daemon(12345)
+            self.assertTrue(done.wait(timeout=2.0))
+
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(fn is None for fn in calls))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

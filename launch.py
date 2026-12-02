@@ -218,22 +218,20 @@ def _cmd_list_devices() -> None:
 # ---------- DualSense HID speaker re-assertion daemon ----------
 
 def _start_hid_route_daemon(hproc) -> None:
-    """Start a daemon thread that re-asserts the DualSense speaker route at +3 s and +8 s.
+    """Start a daemon thread that continuously re-asserts the DualSense speaker route every 3 s.
 
-    GoWR.exe (libScePad) may reset audio_control on pad init; re-sending ensures the
-    onboard speaker stays enabled throughout gameplay.
+    GoWR.exe (libScePad) resets audio_control back to 0x00 when the controller first wakes
+    on button input at the title screen (and on USB reconnects or DualSense Edge profile
+    switches). Periodic re-assertion keeps the onboard speaker enabled throughout gameplay
+    without spamming launch.log or touching motors, LEDs, or adaptive triggers.
     """
     def _run():
         try:
             from dualsense_hid import enable_dualsense_speaker
         except Exception:
             return
-        for sleep_secs in (3.0, 5.0):   # +3 s, then +5 s more (= +8 s from game start)
-            deadline = time.time() + sleep_secs
-            while time.time() < deadline:
-                if k32.WaitForSingleObject(hproc, 50) != 0x102:  # game exited
-                    return
-            enable_dualsense_speaker(log)
+        while k32.WaitForSingleObject(hproc, 3000) == 0x102:  # WAIT_TIMEOUT -> game still running
+            enable_dualsense_speaker()
 
     t = threading.Thread(target=_run, daemon=True, name="hid-route")
     t.start()
@@ -637,7 +635,7 @@ def main():
         k32.ResumeThread(pi.hThread)
         k32.CloseHandle(pi.hThread)
 
-        # Re-assert HID speaker route at +3 s and +8 s in case GoWR.exe resets on pad init
+        # Continuously re-assert HID speaker route every 3 s while GoWR.exe runs
         if is_ds_ep and not no_hid_route:
             _start_hid_route_daemon(pi.hProcess)
 
